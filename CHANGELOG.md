@@ -5,7 +5,18 @@ All notable changes to OnramperSDK are documented here. Format follows
 
 ## [Unreleased]
 
-_Nothing yet._
+## [1.6.1]
+
+### Added
+
+- Apps that use the SDK through Onramper's React Native or Flutter package can
+  now be told apart in Onramper's diagnostics. Native integrations see no
+  change. In those apps, `client.configured` carries a `wrapper` field, and two
+  new log events flag a package problem without affecting checkouts:
+  `wrapper.rejected` (the package reported a version the SDK can't read) and
+  `wrapper.versionMismatch` (the package was built for a different SDK
+  version). See the
+  [log catalogue](https://github.com/onramper/onramper-ios/blob/master/docs/logging.md#catalogue).
 
 ## [1.6.0]
 

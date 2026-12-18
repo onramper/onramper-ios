@@ -28,8 +28,8 @@ let package = Package(
     targets: [
         .binaryTarget(
             name: "OnramperSDK",
-            url: "https://github.com/onramper/onramper-ios/releases/download/v1.6.0/OnramperSDK.xcframework.zip",
-            checksum: "c2536ad456176dd03c1bb5ff4e0d1ecc888655418d1f3d8751cdf687e9690e5a"
+            url: "https://github.com/onramper/onramper-ios/releases/download/v1.6.1/OnramperSDK.xcframework.zip",
+            checksum: "987e6658c18eada4e43273f2da05af1dc85ebf63c6413b003bc850cfd79b517a"
         ),
         // Shipped as source: it builds against Stripe's SDK, which cannot be
         // pre-built into a binary, and against OnramperSDK's

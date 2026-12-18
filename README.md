@@ -18,7 +18,7 @@ Add to your `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/onramper/onramper-ios.git", from: "1.6.0")
+    .package(url: "https://github.com/onramper/onramper-ios.git", from: "1.6.1")
 ]
 ```
 
@@ -49,19 +49,35 @@ In 1.5.0 the `OnramperSDK` product contained the Stripe checkout and built Strip
 
 `OnramperClient.sdkVersion` returns the SDK version as plain semver (e.g. `"1.6.0"`), from any thread and without an `OnramperClient` instance. Don't read it from the framework bundle: the xcframework's `CFBundleShortVersionString` is not the SDK version, and under static linking `Bundle(for:)` returns your app's version.
 
+## How it works
+
+You wire three things: **your backend** mints session tokens by calling Onramper's API; **your app** initializes the SDK with the first `(sessionId, sessionToken)` pair, plus a closure the SDK can call for a fresh pair if the session expires later; **your UI** embeds the checkout button the SDK returns. The button handles login, Terms-of-Service consent, payment rendering and silent re-authentication.
+
+A typical checkout maps to these calls, in order:
+
+1. **Backend mints a session.** Your server calls Onramper's partner endpoint with your signed partner key and gets back a one-shot `(sessionId, sessionToken)` pair. It hands them to the app over your normal channel.
+2. **App initializes the SDK.** `initialize(sessionId:sessionToken:)` runs device attestation and exchanges the token for an authenticated SDK session. `state` becomes `.ready`.
+3. **App requests a checkout.** `getCheckoutRequirements(_:)` creates a checkout intent, resolves what consent or sign-in is needed for this user and amount, and returns a `CheckoutRequirementsResult` with a SwiftUI button and the priced quote.
+4. **App embeds `result.button`.** The user sees "Buy" and the Terms-of-Service sentence for the selected provider.
+5. **User taps Buy.** The button records the ToS consent timestamp, presents the OnramperID login sheet if the provider needs the user's identity, then finalizes the checkout.
+6. **SDK renders the payment surface** the provider needs (Apple Pay, card webview, …), chosen from the provider's response. State moves through `.finalizing` → `.rendering(...)`.
+7. **Outcome.** `.completed`, `.paymentPending` or `.failed(OnramperError)` (see [Payment surface](#payment-surface)). Call `await sdk.reset()` to return to `.ready` for another checkout.
+
+Token refresh (SDK session and OnramperID user token) is automatic. Your code only sees it if both refresh paths are exhausted, and then the SDK calls `sessionExpirationHandler` for a fresh `(sessionId, sessionToken)` pair.
+
+### What OnramperID is
+
+OnramperID is Onramper's hosted sign-in and identity layer. It collects whatever identity data the chosen provider requires (email, name, contact details, documents), so you don't host a login UI or hold that data yourself.
+
+- The SDK presents OnramperID as a sheet on Buy, **only when** the checkout's requirements include `user_info` or a phone `reverification` (the user re-verifies their existing number). If the provider needs neither, no sheet appears.
+- The sign-in redirect is a hosted HTTPS callback handled inside the sheet: you don't register a custom URL scheme or universal link.
+- Token refresh, re-authentication, and re-presenting the login sheet after a terminal refresh failure are handled by the SDK. You never read, write or inspect OnramperID tokens.
+
 ## Quick Start
 
 ### 1. Mint a session (partner backend)
 
 Your backend calls `POST /v2/partners/{apiKey}/client-sessions` (signed with the partner key) and receives an opaque `(sessionId, sessionToken)` pair. Hand both to the app via your own channel — the token is single-use and time-bounded, and not a credential the SDK can mint on its own.
-
-**Trusted login (optional).** If your backend has already verified the user's email, add `user: { email }` to the same signed request. On Buy, the SDK then signs the user in to OnramperID without the email OTP (see [Trusted partner login](#trusted-partner-login)).
-
-- Send the email from your **own verified user record**, never from the app's request.
-- A user who changes their email must re-verify it before you send the new address.
-- Your `sessionExpirationHandler` creates a new session, so send `user.email` again there.
-- When `user` is present, the response also carries `trustedLogin: "bound" | "unavailable"`. `"unavailable"` means the session was created but sign-in stays the normal OTP flow.
-- Trusted login must be enabled for your integration on the Onramper side; until then every session reports `"unavailable"`. Talk to your Onramper contact.
 
 ### 2. Initialize
 
@@ -69,7 +85,7 @@ Your backend calls `POST /v2/partners/{apiKey}/client-sessions` (signed with the
 import OnramperSDK
 
 let sdk = OnramperClient(configuration: .init(
-    apiKey: "pk_live_...",
+    apiKey: "pk_prod_...",
     clientId: "YOUR_ONRAMPER_ID_CLIENT_ID",
     environment: .production,
     logLevel: .off,                     // .info while integrating; see "Logging" below
@@ -232,17 +248,25 @@ struct BuyView: View {
 }
 ```
 
-#### Trusted partner login
+If the user's OnramperID session expires mid-checkout, the button re-presents the login sheet; the user signs in again and the checkout resumes.
 
-When login is needed, the Buy tap first asks Onramper for a one-time login token for the session (the Buy button keeps spinning meanwhile). For a session minted with a verified `user.email` (see step 1):
+#### Customizing the Buy button
 
-- **Best case:** no login UI at all — the user goes straight to the payment sheet.
-- **Profile fields missing:** only the OnramperID "additional info" form appears. There is no OTP screen and no "Grant permission" screen.
-- If an OnramperID account already exists for that email, the user is signed in to it; otherwise one is created with the email marked verified.
-- **Any failure** (no token, timeout, rejected token): the normal OnramperID sign-in with OTP appears instead. Trusted login never blocks sign-in, and there is no error to handle.
-- **While the Buy button spins** the login sheet is already presented, just invisible (up to ~15s). Your screen stays interactive, but it can't present its own sheet or modal until the login sheet appears or closes.
+Pass a `CheckoutButtonStyle` to `getCheckoutRequirements(_:buttonStyle:)` to brand the button. Style is **per checkout**, not global: pass the same value on every call for a consistent look.
 
-For sessions without `user.email`, or partners without trusted login, the Buy button spins briefly and the normal login sheet appears. No app code changes are needed beyond sending `user.email` from your backend — and, when your user changes, calling `signOut()` and starting a new `OnramperClient` with a session minted for the new user (see [step 6](#6-reset)).
+```swift
+let style = CheckoutButtonStyle(
+    backgroundColor: Color(red: 0.10, green: 0.45, blue: 0.98),   // your brand
+    foregroundColor: .white,
+    borderRadius: 8
+)
+let result = try await sdk.getCheckoutRequirements(request, buttonStyle: style)
+
+// Or follow the host app's accent colour:
+// buttonStyle: .init(backgroundColor: .accentColor, foregroundColor: .white, borderRadius: 12)
+```
+
+Only these three properties are styleable. The label ("Buy"), height, padding, font, the ToS sentence and the login / payment sheets belong to the SDK. If your design needs more, ask Onramper rather than wrapping the button in a custom container (the view is opaque and may relayout).
 
 ### 4. Requirements Handling
 
@@ -302,14 +326,14 @@ await sdk.reset()
 
 `reset()` keeps the user's OnramperID login active so the next checkout skips the login sheet (and, in the Stripe checkout, the user's Link sign-in for this app session). To clear the stored OIDC tokens (a "Sign out" / "Switch account" affordance, or when your app's own user logs out), call `signOut()`. It also clears the OnramperID web session, so the next sign-in doesn't offer to continue as the previous user, closes a login sheet that is open (visible or not) without reporting an error, and logs the user out of Link in the Stripe checkout.
 
-**When your app's signed-in user changes:** call `signOut()`, then mint a new SDK session with the new user's `user.email` and create + initialize a new `OnramperClient`. An existing OnramperID login on the device wins, so without `signOut()` the next checkout reuses the previous user's OnramperID account. After `signOut()` alone, sign-in falls back to the normal OTP flow: trusted login stays off for that client, because its session was minted for the previous user.
+**When your app's signed-in user changes:** call `signOut()`. An existing OnramperID login on the device wins, so without `signOut()` the next checkout reuses the previous user's OnramperID account.
 
 ```swift
 await sdk.signOut()
 // Clears the stored OIDC access + refresh tokens and the OnramperID web
 // session, closes any open login sheet, and calls reset(). The next
 // checkout that requires `user_info` re-presents the OnramperID login sheet
-// (normal OTP sign-in; trusted login stays off for this client). The SDK
+// (normal OTP sign-in). The SDK
 // session (DPoP key + partner session) is preserved, so checkout keeps
 // working on this client.
 ```
@@ -425,9 +449,17 @@ sdk.$currentTransactionId
     .sink { transactionId in analytics.log(transactionId) }
 ```
 
-**This is the id to store, and the one to quote to Onramper support.** It is distinct from the checkout id delivered by `checkoutStarted` / `didStartCheckout` and `completed` / `didCompleteCheckout`, which identifies a single checkout *attempt* — a new one is issued every time the intent is re-created, including each time the user dismisses the payment sheet. One user journey can burn several checkout ids while producing at most one transaction id.
+**This is the id to store, and the one to quote to Onramper support.** The SDK surfaces two identifiers, and they are not interchangeable:
 
-If you consume the event stream, the same value is on the finalize response as `onramperTransactionId`. Read `currentTransactionId` before calling `reset()`, which clears it.
+| | Checkout id | Transaction id (`onramperTransactionId`) |
+|---|---|---|
+| **What it identifies** | One checkout *attempt* | The *transaction* |
+| **Shape** | UUID | ULID |
+| **Lifetime** | Single-use. Consumed by finalize, and re-issued whenever the intent is re-created — including every time the user dismisses the payment sheet. | Stable for the transaction. |
+| **Available from** | `checkoutStarted` / `completed` events, `didStartCheckout` / `didCompleteCheckout` | `currentTransactionId` (from finalize onward), or `checkoutFinalized(response).onramperTransactionId` |
+| **Use it for** | Correlating SDK logs within one attempt. | **Support, reconciliation and status lookups.** |
+
+One user journey can burn several checkout ids while producing at most one transaction id. If you persist one identifier, persist the transaction id, and read `currentTransactionId` before calling `reset()`, which clears it.
 
 ### Delegate (UIKit)
 
@@ -463,7 +495,7 @@ for await event in sdk.events {
 
     // Provider lifecycle (also delivered via didReceiveProviderEvent) — informational, the SDK drives the flow
     case .providerReady, .paymentAuthorized, .paymentProcessing: break
-    case .paymentPending: break     // accepted, settlement pending; no .completed follows
+    case .paymentPending: break     // accepted, settlement pending; final for MoonPay, Stripe follows with .completed on delivery
     case .paymentCancelled: break   // cancelled in the provider UI; .checkoutCancelled follows
     case .providerError(let reason): break  // diagnostic code, not user copy; .failed follows
     case .challengeStarted, .challengeCompleted: break  // MoonPay 3-D Secure verification
@@ -471,6 +503,65 @@ for await event in sdk.events {
     }
 }
 ```
+
+## Public API surface
+
+The types you'll interact with, so you can wire them in your own code.
+
+### Methods on `OnramperClient`
+
+| Method | Returns | Throws | Notes |
+|---|---|---|---|
+| `initialize(sessionId:sessionToken:) async throws` | `Void` | `OnramperError` | Runs attestation and the SDK-session bootstrap. Call once per app session. |
+| `getCheckoutRequirements(_:prefill:buttonStyle:) async throws` | `CheckoutRequirementsResult` | `OnramperError`, `CancellationError` | Creates the intent, resolves requirements, returns `{ button, quote }`. Safe to call repeatedly. `prefill` and `buttonStyle` are optional. |
+| `reset() async` | `Void` | — | Returns the SDK to `.ready` after `.completed` / `.failed` / `.paymentPending`. Keeps the session and the OnramperID login. |
+| `signOut() async` | `Void` | — | Clears the stored OnramperID tokens and web session, closes any open login sheet, logs the user out of Link (Stripe checkout), and calls `reset()`. Keeps the SDK session. See [6. Reset](#6-reset). |
+
+### Observable properties on `OnramperClient`
+
+| Property | Type | Notes |
+|---|---|---|
+| `state` | `OnramperState` | `@Published`. Current state; carries associated values on some cases. |
+| `lastError` | `OnramperError?` | `@Published`. The error of the most recent `.failed` state. Kept until `reset()` (or `signOut()`, which calls it) clears it — a later successful call does not. |
+| `tosRequirements` | `[ToSRequirement]?` | `@Published`. ToS items from the latest intent. The button renders them; read them only for a custom ToS surface. |
+| `currentTransactionId` | `String?` | `@Published`. See [The transaction id](#the-transaction-id). `nil` before finalize; cleared by `reset()` and by a re-created intent. |
+| `sessionId` | `String?` | The partner session id passed to `initialize(...)`. `nil` until bootstrap succeeds. |
+| `events` | `AsyncStream<CheckoutEvent>` | Event feed (below). |
+| `delegate` | `OnramperDelegate?` *(weak)* | UIKit-style callbacks. |
+
+`OnramperClient.sdkVersion` (static, `String`) is the installed SDK version — see [Checking the installed version](#checking-the-installed-version).
+
+### `CheckoutEvent` cases
+
+| Case | Fires when |
+|---|---|
+| `stateChanged(OnramperState)` | Any state transition. |
+| `checkoutStarted(String)` | The intent was created; the `String` is the checkout id. |
+| `loginRequired([CheckoutRequirement])` | The intent requires `user_info` or a phone `reverification`; the OnramperID sheet will appear on Buy. |
+| `readyToCheckout` | All requirements are satisfied; Buy goes straight to finalize. |
+| `requirementSatisfied(CheckoutRequirementType)` | A requirement (`tos`, `amount_limit`, `user_info`, `reverification`) passed. The OnramperID flow emits one per type it resolves. |
+| `checkoutFinalized(CheckoutFinalizeResponse)` | The checkout was finalized; the payment surface is about to render. Carries `onramperTransactionId` (also published as `currentTransactionId`). |
+| `renderingStarted(url:renderType:)` | The payment view is on screen. |
+| `completed(checkoutId:)` | Terminal success. |
+| `failed(OnramperError)` | Terminal failure. |
+| `checkoutCancelled` | The user dismissed the payment sheet. The SDK re-prepares the intent (checkout ids are single-use) and returns to `.readyToCheckout`; Buy starts a fresh checkout. |
+
+**Provider lifecycle events**, from provider payment surfaces, on `events` and via `didReceiveProviderEvent`. Informational — the SDK drives the flow:
+
+| Case | Fires when |
+|---|---|
+| `providerReady` | The provider page loaded and is ready for input. |
+| `paymentAuthorized` | The user authorized the payment (e.g. the Apple Pay sheet). Not terminal. |
+| `paymentProcessing` | The provider accepted the payment and is settling it. |
+| `paymentPending` | The payment was accepted but settlement is pending; the SDK moves to `.paymentPending`. For MoonPay no `completed` follows — track `currentTransactionId` through your status flow. A Stripe checkout follows with `completed` when the crypto is delivered. Dismissing the sheet keeps this outcome. |
+| `paymentCancelled` | The user cancelled in the provider's UI. `checkoutCancelled` follows. |
+| `providerError(reason:)` | The provider reported a failure. `reason` is a diagnostic code, not user copy; `failed` follows. |
+| `challengeStarted` / `challengeCompleted` | MoonPay's 3-D Secure challenge opened / finished. |
+| `customerOnboardingRequired` | MoonPay guest checkout wasn't available; the SDK opens MoonPay onboarding to continue. |
+
+### `OnramperState` cases
+
+`idle`, `initializing`, `ready`, `checkoutPreparing`, `requireLogin([CheckoutRequirement])`, `authenticating`, `readyToCheckout`, `finalizing`, `rendering(RenderContext)`, `paymentPending`, `completed`, `failed(OnramperError)`. `RenderContext` carries `url`, `renderType` and `paymentType`. If you `switch` on state, bind the associated values; `state.label` is for logging only. See [State Machine](#state-machine) for the transitions.
 
 ## Error Handling
 
@@ -565,7 +656,7 @@ Supply `logHandler` to send records to your own sink — for example a file you 
 
 ```swift
 OnramperConfiguration(
-    apiKey: "pk_live_...",
+    apiKey: "pk_prod_...",
     clientId: "YOUR_ONRAMPER_ID_CLIENT_ID",
     logLevel: .debug,
     logHandler: { record in
@@ -580,7 +671,41 @@ Each record has `timestamp`, `level`, `category` (e.g. `HTTP`, `Checkout`, `OIDC
 
 The handler is called synchronously on whichever thread emits the record (main thread, SDK actors, background queues): keep it fast and thread-safe, don't call back into the SDK, and hop to the main thread yourself if your sink needs it.
 
+`OnramperLogRecord(timestamp:level:category:event:context:)` is public, so wrappers (for example a cross-platform bridge) can build or re-create records. Values you put in a record yourself are **not** sanitized — only records the SDK emits are.
+
+See [docs/logging.md](docs/logging.md) for the record format, a write-to-file recipe and the full event catalogue.
+
 **Privacy.** The SDK never logs tokens, credentials, DPoP proofs, attestation objects, request or response bodies, card data or prefill values. URLs are reduced to their host, HTTP paths to route templates, wallet addresses are masked, and errors are summarized. A final sanitizer also redacts anything that looks like a URL, email, phone number, card number or token. Provider error messages and (at `.debug`) payment-page JavaScript errors are kept for diagnosis after this best-effort redaction, so **treat exported logs as potentially containing personal data**. Your app owns their storage, retention and export.
+
+## Testing
+
+- Use `environment: .staging` and a staging `apiKey` while integrating.
+- Device attestation doesn't run in the Simulator, so you exercise the fallback path there. Test on a real device before shipping (the [Stripe checkout](#stripe-checkout-experimental) only runs on a physical iPhone).
+- Networking is configured inside the SDK; there is no transport to wire up.
+- Set `logLevel: .info` or `.debug` to follow a checkout in Console.app (subsystem `com.onramper.sdk`), and switch back to `.off` before shipping.
+
+## What you don't need to do
+
+- Build a Terms-of-Service screen — the SDK renders consent text and links under the Buy button.
+- Build an OnramperID login UI — the SDK presents it on Buy, and again if the user's session expires mid-checkout.
+- Catch 401s and retry — the SDK refreshes both tokens proactively and reactively. You only handle a token failure if `sessionExpirationHandler` can't deliver a fresh `(sessionId, sessionToken)` pair.
+- Handle the encrypted checkout payload — the SDK carries it from the intent response to finalize.
+- Wire device attestation, secure storage or `PrivacyInfo.xcprivacy` — all shipped.
+- Pick the payment surface — the SDK picks it from the provider's response.
+- Render provider payment disclosures — for MoonPay the SDK shows the required text next to the Apple Pay button; it can't be hidden.
+
+## Going live checklist
+
+- [ ] Production `apiKey` and `clientId` configured per build flavour.
+- [ ] App Attest entitlement enabled on the production app id.
+- [ ] Backend session endpoint deployed and reachable from the app; it returns both `sessionId` and `sessionToken`.
+- [ ] `sessionExpirationHandler` wired to your auth client, and tested by forcing a session expiry mid-checkout (the user should see no error).
+- [ ] `logLevel` set to `.off` in production builds.
+- [ ] Tested on a real device, not only the Simulator.
+- [ ] Error UI covers `amountOutOfRange`, `quoteUnavailable`, `checkoutForbidden`, `temporaryFailure`, `networkError`, `deviceBlocked`, `securityTrustFailed`, `configurationError`, `unrecoverable`, `paymentFailed`, `providerFailed` and `applePayNotConfigured` (or shows `userMessage` for all of them).
+- [ ] `.paymentPending` handled: the payment is tracked by `currentTransactionId`, not treated as success or failure.
+- [ ] `OnramperLog.isVerboseBuild` is `false` in the build you ship.
+- [ ] Analytics / observability hooked into the delegate, the `events` stream or `@Published state`.
 
 ## Distribution
 
